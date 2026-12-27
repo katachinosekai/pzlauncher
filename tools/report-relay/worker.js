@@ -1,9 +1,13 @@
+import { validateRimCapture, MAX_CAPTURE } from "./rim-capture.js";
+
 const MAX_TEXT = 4000;
 const MAX_LOGS = 20 * 1024 * 1024;
 const MAX_BODY = MAX_LOGS + 256 * 1024;
 const PER_IP_PER_HOUR = 3;
 const PER_DAY = 50;
-const APPS = ["pzlauncher"];
+const APPS = ["pzlauncher", "hidrelay"];
+
+const RIM_CAPTURE = "rim-capture";
 
 const json = (status, obj) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
@@ -48,6 +52,28 @@ const field = (form, name, max) => {
   return typeof v === "string" ? v.slice(0, max) : "";
 };
 
+async function rimCapture(env, form, now, day) {
+  if (form.get("logs")) return json(400, { error: "no attachments in a rim capture" });
+  const text = form.get("payload");
+  if (typeof text !== "string") return json(400, { error: "missing capture" });
+  if (new TextEncoder().encode(text).length > MAX_CAPTURE) return json(413, { error: "capture too large" });
+  const v = validateRimCapture(text);
+  if (!v.ok) return json(400, { error: v.error });
+  const c = v.capture;
+  const id = now.toISOString().replace(/[-:.TZ]/g, "") + "-" + crypto.randomUUID().slice(0, 8);
+  const path = "reports/hidrelay/rim-captures/" + day + "/" + id + ".json";
+  const stored = JSON.stringify(c, null, 2) + "\n";
+  await github(env, "PUT", "/contents/" + path, { message: "rim capture " + id, content: base64(new TextEncoder().encode(stored)) });
+  const title = "[hidrelay] rim capture: " + c.rim.model;
+  const body =
+    "App: hidrelay  Version: `" + c.hidrelay_version + "`  OS: `" + c.os + "`" +
+    "\n\nType: rim-capture  Rim model: " + c.rim.model + "  Rim code: " + c.rim.code +
+    "\n\n### Note\n" + (c.note || "_(none)_") +
+    "\n\nCapture: [`" + path + "`](../blob/HEAD/" + path + ")";
+  await github(env, "POST", "/issues", { title, body, labels: ["app:hidrelay", "rim-capture"] });
+  return json(200, { ok: true });
+}
+
 export default {
   async fetch(req, env) {
     if (req.method !== "POST") return json(405, { error: "POST only" });
@@ -78,6 +104,10 @@ export default {
     const crash = form.get("crash") === "1";
     const app = field(form, "app", 40);
     if (!APPS.includes(app)) return json(400, { error: "unknown app" });
+    if (field(form, "type", 40) === RIM_CAPTURE) {
+      if (app !== "hidrelay") return json(400, { error: "unknown report type" });
+      return rimCapture(env, form, now, day);
+    }
     if (!doing && !happened) return json(400, { error: "empty report" });
 
     let logsPath = "";
